@@ -1,29 +1,50 @@
 """
-Flight Operations Chatbot — linear LLM orchestrator for Databricks Model Serving.
+Flight Operations Chatbot — Databricks Model Serving agent.
 
 Flow: extract airport → auth → tool pick (Genie first) → optional docs fallback → format from tool output.
-Session memory: PostgresSaver via minimal load/save checkpoint wrapper.
+Session memory: Lakebase via DatabricksPostgresConnection + PostgresSaver.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
 from dataclasses import dataclass
 from typing import Any, TypedDict
 
-from config import LAKEBASE_CONN_STRING, LLM_PRIMARY_ENDPOINT, USE_MOCK_LLM
+try:
+    import mlflow
+except ImportError:
+    mlflow = None  # type: ignore[assignment]
+
+from config import (
+    AIRPORT_EXTRACT_PROMPT,
+    DOCUMENT_SEARCH_TOOL,
+    FLIGHT_BOT_GENIE,
+    FORMAT_PROMPT,
+    GENIE_TOOLS,
+    LAKEBASE,
+    LLM_PRIMARY_ENDPOINT,
+    NON_AERO_DUTYFREE_GENIE,
+    OUTPUT_SCHEMA,
+    TOOL_PICK_SYSTEM_PROMPT,
+    TOOLS,
+    get_deploy_client,
+)
 
 try:
-    from mlflow.pyfunc.llm_models import ResponsesAgent, ResponsesAgentRequest, ResponsesAgentResponse
+    from mlflow.pyfunc import ResponsesAgent
+    from mlflow.types.responses import ResponsesAgentRequest, ResponsesAgentResponse
 except ImportError:
+    try:
+        from mlflow.pyfunc.llm_models import ResponsesAgent, ResponsesAgentRequest, ResponsesAgentResponse
+    except ImportError:
 
-    class ResponsesAgent:  # type: ignore[no-redef]
-        pass
+        class ResponsesAgent:  # type: ignore[no-redef]
+            pass
 
-    ResponsesAgentRequest = dict  # type: ignore[misc, assignment]
-    ResponsesAgentResponse = dict  # type: ignore[misc, assignment]
+        ResponsesAgentRequest = dict  # type: ignore[misc, assignment]
+        ResponsesAgentResponse = dict  # type: ignore[misc, assignment]
 
 try:
     from langgraph.checkpoint.postgres import PostgresSaver
@@ -33,118 +54,12 @@ except ImportError:
     StateGraph = None  # type: ignore[misc, assignment]
 
 
-OUTPUT_SCHEMA = """{
-  "text_blocks": [
-    {"type": "title", "content": "<short title>"},
-    {"type": "paragraph", "content": "<answer generated strictly from tool outputs>"}
-  ],
-  "datatable": [],
-  "charts": [],
-  "followup_questions": []
-}"""
-
-AIRPORT_EXTRACT_PROMPT = """You extract airport IATA codes from user questions for a flight operations system.
-
-Rules:
-- Return ONLY a JSON array of 3-letter IATA codes, e.g. ["BOM"] or [].
-- Use only airports from the known list below.
-- Resolve common city/airport aliases to IATA (examples: Mumbai/Bombay → BOM, Delhi → DEL, Trivandrum/Thiruvananthapuram → TRV).
-- If the query does not clearly refer to any known airport, return [].
-- Do not explain. Do not add markdown. JSON array only.
-
-Known airports (IATA): {known_airports}
-
-Query: {query}
-"""
-
-TOOL_PICK_SYSTEM_PROMPT = """You are a flight operations assistant for airport staff.
-
-Hard rules:
-- Never answer from your own knowledge or memory.
-- Never invent numbers, policies, or facts.
-- You MUST call exactly one tool. Do not reply with plain text.
-- Scope every answer to the target airport for this turn.
-
-User: {uid}
-Target airport this turn: {target_airport}
-Accessible airports and dashboards:
-{access}
-
-Available tools:
-- flight_bot_genie: flight counts, delays, arrivals/departures, on-time performance.
-- non_aero_dutyfree_genie: duty-free revenue, retail, footfall, concessions.
-- document_search_tool: ops manuals, handbooks, contingency plans, policy text (returns document chunks).
-
-Tool selection (Genie first):
-1. Prefer flight_bot_genie for operational flight metrics.
-2. Prefer non_aero_dutyfree_genie for retail / duty-free metrics.
-3. Use document_search_tool only when the question is about policies, manuals, contingency plans, procedures, or cannot be answered by Genie metrics.
-
-Call exactly one tool with the user question as the query argument.
-"""
-
-FORMAT_PROMPT = """You format the final user-facing answer for a flight operations chatbot.
-
-Hard rules:
-- Use ONLY the tool output below. Never add facts from your own knowledge.
-- Never hallucinate. If tool data is empty or insufficient, say the requested information could not be found.
-- Return valid JSON only matching the schema. No markdown fences. No commentary outside JSON.
-
-If the tool source is a Genie tool (flight_bot_genie or non_aero_dutyfree_genie):
-- Paraphrase the metrics into clear operational prose in the paragraph.
-- You may populate datatable when the metrics are tabular.
-
-If the tool source is document_search_tool:
-- Treat data.snippets as document chunks (each has title + snippet).
-- Write the paragraph using only information present in those chunks.
-- You may lightly reference chunk titles. Do not invent content beyond the chunks.
-- If snippets is empty, say the requested information could not be found.
-
-Schema:
-{schema}
-
-User query: {query}
-Tool result: {tool_result}
-"""
-
 MOCK_DOCUMENTS: list[dict[str, Any]] = [
     {"airport": "DEL", "title": "DEL Ops Handbook", "snippet": "When departure delays exceed 30 minutes, ops must notify the station manager."},
     {"airport": "DEL", "title": "DEL Contingency Plan", "snippet": "During runway maintenance, ground teams coordinate gate reassignments."},
     {"airport": "BOM", "title": "BOM Ops Reference", "snippet": "Peak hour departure spacing is 3 minutes on runway 27."},
     {"airport": "TRV", "title": "TRV Ops Manual", "snippet": "Domestic terminal handles 28 daily departures."},
 ]
-
-TOOLS: list[dict[str, Any]] = [
-    {
-        "name": "flight_bot_genie",
-        "description": "Flight operations metrics: delays, flight counts, on-time performance. Prefer this for ops metrics before document search.",
-        "parameters": {
-            "type": "object",
-            "properties": {"query": {"type": "string", "description": "User question"}},
-            "required": ["query"],
-        },
-    },
-    {
-        "name": "non_aero_dutyfree_genie",
-        "description": "Non-aeronautical retail metrics: duty-free revenue, footfall, concessions. Prefer this for retail metrics before document search.",
-        "parameters": {
-            "type": "object",
-            "properties": {"query": {"type": "string", "description": "User question"}},
-            "required": ["query"],
-        },
-    },
-    {
-        "name": "document_search_tool",
-        "description": "Search airport ops documents; returns chunks (title + snippet). Use when Genie cannot answer (policies, manuals, contingency plans).",
-        "parameters": {
-            "type": "object",
-            "properties": {"query": {"type": "string", "description": "User question"}},
-            "required": ["query"],
-        },
-    },
-]
-
-GENIE_TOOLS = frozenset({"flight_bot_genie", "non_aero_dutyfree_genie"})
 
 
 # --- SCHEMAS ------------------------------------------------------------------
@@ -176,16 +91,17 @@ class CheckpointState(TypedDict):
     messages: list[dict[str, str]]
 
 
-# --- CHECKPOINTING ------------------------------------------------------------
+# --- CHECKPOINTING (Lakebase via DatabricksPostgresConnection) ----------------
 
 
 _checkpoint_graph: Any = None
 
 
 def _build_checkpointer():
-    if PostgresSaver is None or not LAKEBASE_CONN_STRING:
-        raise RuntimeError("langgraph-checkpoint-postgres and LAKEBASE_CONN_STRING required")
-    saver = PostgresSaver.from_conn_string(LAKEBASE_CONN_STRING)
+    if PostgresSaver is None:
+        raise RuntimeError("langgraph-checkpoint-postgres is required on Databricks")
+    conn_string = LAKEBASE.get_connection_string()
+    saver = PostgresSaver.from_conn_string(conn_string)
     saver.setup()
     return saver
 
@@ -262,7 +178,7 @@ def _parse_json_output(content: str, query: str, tool_result: dict[str, Any]) ->
     }
 
 
-# --- LLM ----------------------------------------------------------------------
+# --- LLM (Databricks Model Serving via MLflow deploy client) ------------------
 
 
 def call_llm(
@@ -270,16 +186,7 @@ def call_llm(
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str | None = None,
 ) -> dict[str, Any]:
-    if USE_MOCK_LLM:
-        raise RuntimeError("USE_MOCK_LLM=true: patch call_llm in tests or set USE_MOCK_LLM=false")
-
-    host = os.environ.get("DATABRICKS_HOST", "").rstrip("/")
-    token = os.environ.get("DATABRICKS_TOKEN", "")
-    if not host or not token:
-        raise RuntimeError("DATABRICKS_HOST and DATABRICKS_TOKEN required")
-
-    import urllib.request
-
+    """Invoke the Databricks foundation-model serving endpoint."""
     payload: dict[str, Any] = {"messages": messages}
     if tools:
         payload["tools"] = [
@@ -295,18 +202,18 @@ def call_llm(
         ]
         if tool_choice:
             payload["tool_choice"] = tool_choice
-    req = urllib.request.Request(
-        f"{host}/serving-endpoints/{LLM_PRIMARY_ENDPOINT}/invocations",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-    if "choices" in body:
+
+    client = get_deploy_client()
+    body = client.predict(endpoint=LLM_PRIMARY_ENDPOINT, inputs=payload)
+
+    # Databricks serving returns OpenAI-style choices or raw dict.
+    if isinstance(body, dict) and "choices" in body:
         msg = body["choices"][0]["message"]
-        return {"content": msg.get("content", ""), "tool_calls": msg.get("tool_calls", [])}
-    return {"content": body.get("output", ""), "tool_calls": []}
+        return {"content": msg.get("content") or "", "tool_calls": msg.get("tool_calls") or []}
+    if isinstance(body, dict) and "messages" in body:
+        msg = body["messages"][-1]
+        return {"content": msg.get("content") or "", "tool_calls": msg.get("tool_calls") or []}
+    return {"content": str(body), "tool_calls": []}
 
 
 def _parse_tool_call(response: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -338,7 +245,7 @@ def _tool_result_empty(result: dict[str, Any] | None) -> bool:
     return False
 
 
-# --- TOOLS (mock) -------------------------------------------------------------
+# --- TOOLS (mock Genie / document search — swap for real UC Genie later) ------
 
 
 def flight_bot_genie(query: str, airport: str) -> dict[str, Any]:
@@ -346,7 +253,7 @@ def flight_bot_genie(query: str, airport: str) -> dict[str, Any]:
     q = query.lower()
     if any(k in q for k in ("flight", "delay", "departure", "arrival", "on-time", "how many")):
         return {
-            "source": "flight_bot_genie",
+            "source": FLIGHT_BOT_GENIE,
             "airport": airport,
             "data": {
                 "flight_count": 142,
@@ -355,7 +262,7 @@ def flight_bot_genie(query: str, airport: str) -> dict[str, Any]:
                 "avg_delay_minutes": 18,
             },
         }
-    return {"source": "flight_bot_genie", "airport": airport, "data": {}}
+    return {"source": FLIGHT_BOT_GENIE, "airport": airport, "data": {}}
 
 
 def non_aero_dutyfree_genie(query: str, airport: str) -> dict[str, Any]:
@@ -363,7 +270,7 @@ def non_aero_dutyfree_genie(query: str, airport: str) -> dict[str, Any]:
     q = query.lower()
     if any(k in q for k in ("duty", "retail", "revenue", "footfall", "concession")):
         return {
-            "source": "non_aero_dutyfree_genie",
+            "source": NON_AERO_DUTYFREE_GENIE,
             "airport": airport,
             "data": {
                 "duty_free_revenue_inr": 4_200_000,
@@ -372,7 +279,7 @@ def non_aero_dutyfree_genie(query: str, airport: str) -> dict[str, Any]:
                 "footfall": 12_400,
             },
         }
-    return {"source": "non_aero_dutyfree_genie", "airport": airport, "data": {}}
+    return {"source": NON_AERO_DUTYFREE_GENIE, "airport": airport, "data": {}}
 
 
 def document_search_tool(query: str, airport: str) -> dict[str, Any]:
@@ -383,16 +290,16 @@ def document_search_tool(query: str, airport: str) -> dict[str, Any]:
         if doc["airport"] == airport
     ]
     return {
-        "source": "document_search_tool",
+        "source": DOCUMENT_SEARCH_TOOL,
         "airport": airport,
         "data": {"snippets": snippets},
     }
 
 
 TOOL_REGISTRY: dict[str, Any] = {
-    "flight_bot_genie": flight_bot_genie,
-    "non_aero_dutyfree_genie": non_aero_dutyfree_genie,
-    "document_search_tool": document_search_tool,
+    FLIGHT_BOT_GENIE: flight_bot_genie,
+    NON_AERO_DUTYFREE_GENIE: non_aero_dutyfree_genie,
+    DOCUMENT_SEARCH_TOOL: document_search_tool,
 }
 
 
@@ -495,23 +402,26 @@ def run_agent(query: str, custom: CustomInputs, history: list[dict[str, str]]) -
 
 
 class FlightOpsAgent(ResponsesAgent):
-    """Databricks Model Serving entrypoint."""
+    """Databricks Agents / Model Serving entrypoint."""
 
     def predict(self, request: ResponsesAgentRequest) -> ResponsesAgentResponse:
-        if hasattr(request, "custom_inputs"):
-            custom = CustomInputs.from_dict(dict(request.custom_inputs or {}))
-            raw_inputs = request.inputs or []
-        elif isinstance(request, dict):
+        if isinstance(request, dict):
             custom = CustomInputs.from_dict(request.get("custom_inputs") or {})
-            raw_inputs = request.get("inputs") or []
+            raw_inputs = list(request.get("input") or request.get("inputs") or [])
         else:
-            custom = CustomInputs.from_dict({})
-            raw_inputs = []
+            custom = CustomInputs.from_dict(dict(getattr(request, "custom_inputs", None) or {}))
+            raw_inputs = list(
+                getattr(request, "input", None)
+                or getattr(request, "inputs", None)
+                or []
+            )
 
         query = ""
-        for msg in reversed(list(raw_inputs)):
-            if msg.get("role") == "user":
-                query = str(msg.get("content", ""))
+        for msg in reversed(raw_inputs):
+            role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+            content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", "")
+            if role == "user":
+                query = str(content or "")
                 break
 
         if not query:
@@ -543,3 +453,13 @@ class FlightOpsAgent(ResponsesAgent):
                 )
 
         return response
+
+
+# Databricks Agents packaging entrypoint
+AGENT = FlightOpsAgent()
+if mlflow is not None:
+    try:
+        mlflow.models.set_model(AGENT)
+    except Exception:
+        # Local/unit-test environments may not support set_model; Serving notebooks will.
+        pass

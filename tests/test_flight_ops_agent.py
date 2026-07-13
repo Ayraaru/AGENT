@@ -46,8 +46,6 @@ def _llm_flow(
 
 class FlightOpsAgentTests(unittest.TestCase):
     def setUp(self):
-        self._env = patch.dict(os.environ, {"USE_MOCK_LLM": "true"}, clear=False)
-        self._env.start()
         self._checkpoint_store: dict[str, list[dict[str, str]]] = {}
 
         def _load(tid: str) -> list[dict[str, str]]:
@@ -65,7 +63,6 @@ class FlightOpsAgentTests(unittest.TestCase):
 
     def tearDown(self):
         self._checkpoint_patch.stop()
-        self._env.stop()
 
     def _predict(self, query: str, custom_inputs: dict, llm_side_effect: list[dict]) -> dict:
         with patch.object(agent, "call_llm", side_effect=llm_side_effect):
